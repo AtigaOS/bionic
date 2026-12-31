@@ -82,9 +82,19 @@ bool ContextsSerialized::MapSerialPropertyArea(bool access_rw, bool* fsetxattr_f
   return serial_prop_area_;
 }
 
-bool ContextsSerialized::InitializeProperties() {
-  if (!property_info_area_file_.LoadDefaultPath()) {
-    return false;
+bool ContextsSerialized::InitializeProperties(bool load_default_path) {
+  if (load_default_path) {
+    if (!property_info_area_file_.LoadDefaultPath()) {
+      return false;
+    }
+  } else {
+    char tree_filename[PROP_FILENAME_MAX];
+    int len = async_safe_format_buffer(tree_filename, sizeof(tree_filename), "%s/property_info",
+                                       filename_);
+    if (len < 0 || len >= static_cast<int>(sizeof(tree_filename)) ||
+        !property_info_area_file_.LoadPath(tree_filename)) {
+      return false;
+    }
   }
 
   if (!InitializeContextNodes()) {
@@ -95,9 +105,10 @@ bool ContextsSerialized::InitializeProperties() {
   return true;
 }
 
-bool ContextsSerialized::Initialize(bool writable, const char* filename, bool* fsetxattr_failed) {
+bool ContextsSerialized::Initialize(bool writable, const char* filename,
+                                    bool* fsetxattr_failed, bool load_default_path) {
   filename_ = filename;
-  if (!InitializeProperties()) {
+  if (!InitializeProperties(load_default_path)) {
     return false;
   }
 

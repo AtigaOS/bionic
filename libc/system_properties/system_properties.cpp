@@ -29,6 +29,7 @@
 #include "system_properties/system_properties.h"
 
 #include <errno.h>
+#include <stdio.h>
 #include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
@@ -49,6 +50,8 @@
 
 #define SERIAL_DIRTY(serial) ((serial)&1)
 #define SERIAL_VALUE_LEN(serial) ((serial) >> 24)
+#define APPCOMPAT_PREFIX "ro.appcompat_override."
+#define APPCOMPAT_OVERRIDE_ENV_VAR "BIONIC_APPCOMPAT_OVERRIDE"
 
 static bool is_dir(const char* pathname) {
   struct stat info;
@@ -71,11 +74,13 @@ bool SystemProperties::Init(const char* filename) {
     return false;
   }
   strcpy(property_filename_, filename);
+  use_appcompat_override_ = getenv(APPCOMPAT_OVERRIDE_ENV_VAR) != nullptr;
+  appcompat_override_contexts_ = nullptr;
 
   if (is_dir(property_filename_)) {
     if (access("/dev/__properties__/property_info", R_OK) == 0) {
       contexts_ = new (contexts_data_) ContextsSerialized();
-      if (!contexts_->Initialize(false, property_filename_, nullptr)) {
+      if (!contexts_->Initialize(false, property_filename_, nullptr, true)) {
         return false;
       }
     } else {
@@ -95,16 +100,54 @@ bool SystemProperties::Init(const char* filename) {
 }
 
 bool SystemProperties::AreaInit(const char* filename, bool* fsetxattr_failed) {
+  return AreaInit(filename, fsetxattr_failed, true);
+}
+
+bool SystemProperties::AreaInit(const char* filename, bool* fsetxattr_failed,
+                                bool load_default_path) {
   if (strlen(filename) >= PROP_FILENAME_MAX) {
     return false;
   }
   strcpy(property_filename_, filename);
+  use_appcompat_override_ = getenv(APPCOMPAT_OVERRIDE_ENV_VAR) != nullptr;
 
   contexts_ = new (contexts_data_) ContextsSerialized();
-  if (!contexts_->Initialize(true, property_filename_, fsetxattr_failed)) {
+  if (!contexts_->Initialize(true, property_filename_, fsetxattr_failed, load_default_path)) {
     return false;
   }
+
+  appcompat_override_contexts_ = nullptr;
+  int appcompat_len = snprintf(appcompat_filename_, sizeof(appcompat_filename_),
+                               "%s/appcompat_override", property_filename_);
+  if (appcompat_len > 0 && appcompat_len < static_cast<int>(sizeof(appcompat_filename_)) &&
+      access(appcompat_filename_, F_OK) != -1) {
+    auto* appcompat_contexts = new (appcompat_override_contexts_data_) ContextsSerialized();
+    bool appcompat_fsetxattr_failed = false;
+    if (appcompat_contexts->Initialize(true, appcompat_filename_, &appcompat_fsetxattr_failed,
+                                       false)) {
+      appcompat_override_contexts_ = appcompat_contexts;
+    } else {
+      // The appcompat folder exists, but initializing it failed. Keep booting without it.
+      async_safe_format_log(ANDROID_LOG_WARN, "libc",
+                            "Failed to initialize appcompat override properties");
+      appcompat_filename_[0] = '\0';
+    }
+  } else {
+    appcompat_filename_[0] = '\0';
+  }
+
   initialized_ = true;
+  return true;
+}
+
+bool SystemProperties::EnableOverrides() {
+  if (!initialized_) {
+    return false;
+  }
+  use_appcompat_override_ = true;
+  // This putenv is safe as it's only called in the single-threaded zygote and aims to send info
+  // to the child processes only.
+  putenv(const_cast<char*>(APPCOMPAT_OVERRIDE_ENV_VAR "=1"));
   return true;
 }
 
@@ -127,6 +170,21 @@ const prop_info* SystemProperties::Find(const char* name) {
     return nullptr;
   }
 
+  // If appcompat override is enabled, first try finding the APPCOMPAT_PREFIXed system property.
+  if (use_appcompat_override_) {
+    char override_name[256];
+    int len = snprintf(override_name, sizeof(override_name), "%s%s", APPCOMPAT_PREFIX, name);
+    if (len > 0 && len < static_cast<int>(sizeof(override_name))) {
+      prop_area* pa = contexts_->GetPropAreaForName(override_name);
+      if (pa) {
+        const prop_info* pi = pa->find(override_name);
+        if (pi) {
+          return pi;
+        }
+      }
+    }
+  }
+
   prop_area* pa = contexts_->GetPropAreaForName(name);
   if (!pa) {
     async_safe_format_log(ANDROID_LOG_ERROR, "libc", "Access denied finding property \"%s\"", name);
@@ -134,6 +192,10 @@ const prop_info* SystemProperties::Find(const char* name) {
   }
 
   return pa->find(name);
+}
+
+static bool is_appcompat_override(const char* name) {
+  return strncmp(name, APPCOMPAT_PREFIX, strlen(APPCOMPAT_PREFIX)) == 0;
 }
 
 static bool is_read_only(const char* name) {
@@ -231,26 +293,60 @@ int SystemProperties::Update(prop_info* pi, const char* value, unsigned int len)
     return -1;
   }
 
-  prop_area* pa = contexts_->GetSerialPropArea();
-  if (!pa) {
+  bool have_override = appcompat_override_contexts_ != nullptr;
+  prop_area* serial_pa = contexts_->GetSerialPropArea();
+  prop_area* override_serial_pa =
+      have_override ? appcompat_override_contexts_->GetSerialPropArea() : nullptr;
+  if (!serial_pa) {
     return -1;
+  }
+
+  prop_area* pa = contexts_->GetPropAreaForName(pi->name);
+  if (!pa) {
+    async_safe_format_log(ANDROID_LOG_ERROR, "libc", "Could not find area for \"%s\"", pi->name);
+    return -1;
+  }
+
+  prop_info* override_pi = nullptr;
+  if (have_override) {
+    prop_area* override_pa = appcompat_override_contexts_->GetPropAreaForName(pi->name);
+    if (override_pa) {
+      override_pi = const_cast<prop_info*>(override_pa->find(pi->name));
+    }
   }
 
   uint32_t serial = atomic_load_explicit(&pi->serial, memory_order_relaxed);
   serial |= 1;
   atomic_store_explicit(&pi->serial, serial, memory_order_relaxed);
+  if (override_pi != nullptr) {
+    atomic_store_explicit(&override_pi->serial, serial, memory_order_relaxed);
+  }
   // The memcpy call here also races.  Again pretend it
   // used memory_order_relaxed atomics, and use the analogous
   // counterintuitive fence.
   atomic_thread_fence(memory_order_release);
   strlcpy(pi->value, value, len + 1);
+  if (override_pi != nullptr) {
+    strlcpy(override_pi->value, value, len + 1);
+  }
 
-  atomic_store_explicit(&pi->serial, (len << 24) | ((serial + 1) & 0xffffff), memory_order_release);
+  uint32_t new_serial = (len << 24) | ((serial + 1) & 0xffffff);
+  atomic_store_explicit(&pi->serial, new_serial, memory_order_release);
+  if (override_pi != nullptr) {
+    atomic_store_explicit(&override_pi->serial, new_serial, memory_order_relaxed);
+  }
   __futex_wake(&pi->serial, INT32_MAX);
 
-  atomic_store_explicit(pa->serial(), atomic_load_explicit(pa->serial(), memory_order_relaxed) + 1,
+  atomic_store_explicit(serial_pa->serial(),
+                        atomic_load_explicit(serial_pa->serial(), memory_order_relaxed) + 1,
                         memory_order_release);
-  __futex_wake(pa->serial(), INT32_MAX);
+  if (override_serial_pa != nullptr) {
+    atomic_store_explicit(override_serial_pa->serial(),
+                          atomic_load_explicit(override_serial_pa->serial(),
+                                               memory_order_relaxed) + 1,
+                          memory_order_release);
+  }
+  __futex_wake(serial_pa->serial(), INT32_MAX);
 
   return 0;
 }
@@ -283,6 +379,29 @@ int SystemProperties::Add(const char* name, unsigned int namelen, const char* va
   bool ret = pa->add(name, namelen, value, valuelen);
   if (!ret) {
     return -1;
+  }
+
+  if (appcompat_override_contexts_ != nullptr) {
+    bool is_override = is_appcompat_override(name);
+    const char* override_name = name;
+    if (is_override) override_name += strlen(APPCOMPAT_PREFIX);
+    prop_area* other_pa = appcompat_override_contexts_->GetPropAreaForName(override_name);
+    prop_area* other_serial_pa = appcompat_override_contexts_->GetSerialPropArea();
+    if (other_pa && other_serial_pa) {
+      auto other_pi = const_cast<prop_info*>(other_pa->find(override_name));
+      if (!other_pi) {
+        if (other_pa->add(override_name, strlen(override_name), value, valuelen)) {
+          atomic_store_explicit(other_serial_pa->serial(),
+                                atomic_load_explicit(other_serial_pa->serial(),
+                                                     memory_order_relaxed) + 1,
+                                memory_order_release);
+        }
+      } else if (is_override && valuelen < PROP_VALUE_MAX) {
+        // We already wrote the unprefixed property; the appcompat override should win.
+        atomic_thread_fence(memory_order_release);
+        memcpy(other_pi->value, value, valuelen + 1);
+      }
+    }
   }
 
   // There is only a single mutator, but we want to make sure that

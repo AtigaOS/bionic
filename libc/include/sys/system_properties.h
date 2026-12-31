@@ -94,6 +94,9 @@ int __system_property_get(const char* __name, char* __value);
 /* Deprecated. Use __system_property_foreach instead. */
 const prop_info* __system_property_find_nth(unsigned __n);
 
+/* Enables ro.appcompat_override.* lookups for this process. Only for zygote. */
+int __system_properties_zygote_reload(void);
+
 __END_DECLS
 
 #endif

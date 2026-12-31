@@ -1467,6 +1467,9 @@ LIBC_Q { # introduced=Q
     # Used by libselinux
     __system_properties_init; # apex
 
+    # Used by zygote
+    __system_properties_zygote_reload; # apex
+
     # Used by libmemunreachable
     malloc_backtrace; # apex
     malloc_disable; # apex

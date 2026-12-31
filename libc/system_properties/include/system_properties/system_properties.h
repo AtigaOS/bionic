@@ -55,7 +55,9 @@ class SystemProperties {
   BIONIC_DISALLOW_COPY_AND_ASSIGN(SystemProperties);
 
   bool Init(const char* filename);
+  bool EnableOverrides();
   bool AreaInit(const char* filename, bool* fsetxattr_failed);
+  bool AreaInit(const char* filename, bool* fsetxattr_failed, bool load_default_path);
   uint32_t AreaSerial();
   const prop_info* Find(const char* name);
   int Read(const prop_info* pi, char* name, char* value);
@@ -82,8 +84,13 @@ class SystemProperties {
   static constexpr size_t kMaxContextsSize =
       MAX(sizeof(ContextsSerialized), MAX(sizeof(ContextsSplit), sizeof(ContextsPreSplit)));
   alignas(kMaxContextsAlign) char contexts_data_[kMaxContextsSize];
+  alignas(kMaxContextsAlign) char appcompat_override_contexts_data_[kMaxContextsSize];
   Contexts* contexts_;
+  // Used to serve ro.appcompat_override.* values when enabled for this process.
+  Contexts* appcompat_override_contexts_;
 
   bool initialized_;
+  bool use_appcompat_override_;
   char property_filename_[PROP_FILENAME_MAX];
+  char appcompat_filename_[PROP_FILENAME_MAX];
 };
